@@ -1,0 +1,230 @@
+from binance.client import Client
+import pandas as pd
+import numpy as np
+import time
+import datetime
+
+# ----------------------------
+# 1. API Setup (Use REAL data for accurate testing)
+# ----------------------------
+# We use public data (no keys needed) to get REAL market volume/prices.
+# Testnet data is often "broken" and bad for testing strategies.
+client = Client() 
+
+# ----------------------------
+# 2. Bot Settings
+# ----------------------------
+pairs = ["BTCUSDT", "ETHUSDT"]
+timeframe = "15m"
+initial_balance = 1000.0        # Increased for better simulated leverage
+balance = initial_balance
+risk_per_trade = 0.02           # 2% risk
+leverage = 3
+stop_loss_pct = 0.015           # Widened slightly
+take_profit_pct = 0.03
+trailing_stop_pct = 0.01
+max_trades_per_day = 5
+max_daily_loss = 0.10 * initial_balance
+cooldown_minutes = 15
+
+positions = {}
+daily_loss = 0
+trades_today = 0
+last_trade_time = None
+trade_log = []
+
+# ----------------------------
+# 3. Indicators
+# ----------------------------
+def EMA(series, period):
+    return series.ewm(span=period, adjust=False).mean()
+
+def RSI(series, period=14):
+    delta = series.diff()
+    up = delta.clip(lower=0)
+    down = -1 * delta.clip(upper=0)
+    ma_up = up.rolling(period).mean()
+    ma_down = down.rolling(period).mean()
+    rs = ma_up / ma_down
+    return 100 - (100 / (1 + rs))
+
+# ----------------------------
+# 4. Fetch OHLCV (Real Market Data)
+# ----------------------------
+def get_candles(symbol, interval, limit=100):
+    try:
+        # Using futures_klines to get the Perpetual Price (closest to leverage trading)
+        klines = client.futures_klines(symbol=symbol, interval=interval, limit=limit)
+        df = pd.DataFrame(klines, columns=['open_time','open','high','low','close','volume',
+                                         'close_time','qav','num_trades','taker_base','taker_quote','ignore'])
+        
+        # Convert to float
+        cols = ['open', 'high', 'low', 'close', 'volume']
+        df[cols] = df[cols].astype(float)
+        df['timestamp'] = pd.to_datetime(df['close_time'], unit='ms')
+        return df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]
+    except Exception as e:
+        print(f"Error fetching data for {symbol}: {e}")
+        return pd.DataFrame()
+
+# ----------------------------
+# 5. Adaptive Signal Logic
+# ----------------------------
+def generate_signal(df):
+    if df.empty: return None
+    
+    signal = None
+    ema50 = EMA(df['close'], 50).iloc[-1]
+    ema200 = EMA(df['close'], 200).iloc[-1]
+    
+    # Trend Filters
+    trend_long = ema50 > ema200
+    trend_short = ema50 < ema200
+    
+    rsi = RSI(df['close'], 14).iloc[-1]
+    
+    # Volume Check
+    vol_avg = df['volume'].rolling(20).mean().iloc[-1]
+    vol_now = df['volume'].iloc[-1]
+    volume_confirm = vol_now > vol_avg
+
+    # Price Action (Last 3 candles)
+    recent_closes = df['close'].iloc[-3:].values
+    recent_opens = df['open'].iloc[-3:].values
+    
+    # Simple check: Are the last 2 candles green (Bullish) or red (Bearish)?
+    bullish_pressure = recent_closes[-1] > recent_opens[-1] and recent_closes[-2] > recent_opens[-2]
+    bearish_pressure = recent_closes[-1] < recent_opens[-1] and recent_closes[-2] < recent_opens[-2]
+
+    # --- LOGIC ---
+    if trend_long and volume_confirm:
+        # Buy on Dip in Uptrend
+        if 40 <= rsi <= 60 and bullish_pressure:
+            signal = "LONG"
+            
+    elif trend_short and volume_confirm:
+        # Sell on Rally in Downtrend
+        if 40 <= rsi <= 60 and bearish_pressure:
+            signal = "SHORT"
+            
+    return signal
+
+# ----------------------------
+# 6. Execute Trade (Paper Mode)
+# ----------------------------
+def execute_trade(pair, signal, price):
+    global balance, trades_today, daily_loss, last_trade_time
+    
+    # 🛑 BUG FIX: If no signal, stop here!
+    if signal is None:
+        return 
+
+    now = datetime.datetime.now()
+    
+    # Checks
+    if pair in positions: return # Don't double trade same pair
+    if trades_today >= max_trades_per_day: return
+    if daily_loss >= max_daily_loss: return
+    if last_trade_time and (now - last_trade_time).total_seconds() < cooldown_minutes * 60: return
+
+    # Calculate Position Size
+    entry_value = balance * risk_per_trade * leverage
+    
+    # Set Stop/Take
+    if signal == "LONG":
+        stop = price * (1 - stop_loss_pct)
+        take = price * (1 + take_profit_pct)
+    else: # SHORT
+        stop = price * (1 + stop_loss_pct)
+        take = price * (1 - take_profit_pct)
+
+    positions[pair] = {
+        "type": signal, 
+        "entry": price, 
+        "stop": stop, 
+        "take": take, 
+        "size": entry_value, # Store dollar size of position
+        "timestamp": now
+    }
+    
+    last_trade_time = now
+    trades_today += 1
+    
+    print(f"🚀 [{now.strftime('%H:%M:%S')}] {pair} | {signal} OPEN @ {price:.2f} | SL: {stop:.2f} | TP: {take:.2f}")
+
+# ----------------------------
+# 7. Monitor Positions
+# ----------------------------
+def monitor_positions(df, pair):
+    global balance, daily_loss
+    if pair not in positions: return
+    
+    pos = positions[pair]
+    current_price = df['close'].iloc[-1]
+    pnl = 0
+    closed = False
+    
+    # LONG LOGIC
+    if pos["type"] == "LONG":
+        if current_price <= pos["stop"]:
+            pnl = -pos["size"] * (pos["entry"] - current_price) / pos["entry"] # Approx loss
+            # Better calculation: % change * leverage * margin
+            pct_change = (current_price - pos["entry"]) / pos["entry"]
+            pnl = (pos["size"] / leverage) * pct_change * leverage
+            print(f"🛑 {pair} LONG STOPPED OUT @ {current_price:.2f} | PnL: ${pnl:.2f}")
+            closed = True
+            
+        elif current_price >= pos["take"]:
+            pct_change = (current_price - pos["entry"]) / pos["entry"]
+            pnl = (pos["size"] / leverage) * pct_change * leverage
+            print(f"✅ {pair} LONG TARGET HIT @ {current_price:.2f} | PnL: ${pnl:.2f}")
+            closed = True
+            
+        # Trailing Stop
+        elif current_price >= pos["entry"] * (1 + trailing_stop_pct):
+            new_stop = current_price * (1 - trailing_stop_pct)
+            if new_stop > pos["stop"]:
+                pos["stop"] = new_stop
+                # print(f"Defending {pair} with new stop: {new_stop:.2f}")
+
+    # SHORT LOGIC
+    elif pos["type"] == "SHORT":
+        if current_price >= pos["stop"]:
+            pct_change = (pos["entry"] - current_price) / pos["entry"]
+            pnl = (pos["size"] / leverage) * pct_change * leverage
+            print(f"🛑 {pair} SHORT STOPPED OUT @ {current_price:.2f} | PnL: ${pnl:.2f}")
+            closed = True
+            
+        elif current_price <= pos["take"]:
+            pct_change = (pos["entry"] - current_price) / pos["entry"]
+            pnl = (pos["size"] / leverage) * pct_change * leverage
+            print(f"✅ {pair} SHORT TARGET HIT @ {current_price:.2f} | PnL: ${pnl:.2f}")
+            closed = True
+
+    if closed:
+        balance += pnl
+        if pnl < 0: daily_loss += abs(pnl)
+        del positions[pair]
+
+# ----------------------------
+# 8. Main Loop
+# ----------------------------
+print(f"🤖 Bot Started. Simulated Balance: ${balance}")
+while True:
+    for pair in pairs:
+        df = get_candles(pair, timeframe)
+        if not df.empty:
+            current_price = df['close'].iloc[-1]
+            
+            # 1. Check existing positions
+            monitor_positions(df, pair)
+            
+            # 2. Look for new trades
+            if pair not in positions:
+                signal = generate_signal(df)
+                execute_trade(pair, signal, current_price)
+            
+            print(f"👀 {pair}: ${current_price:.2f} | Active: {'YES' if pair in positions else 'NO'}", end=" | ")
+            
+    print(f"\n💰 Bal: ${balance:.2f} | Loss Today: ${daily_loss:.2f}")
+    time.sleep(60) # Wait 60 seconds
